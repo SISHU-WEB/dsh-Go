@@ -80,26 +80,23 @@ class AgentEngineBar extends ConsumerWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Expanded(
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    spacing: 6,
-                    children: [
-                      for (final option in options)
-                        _EngineCapsule(
-                          id: option.iconId,
-                          label: option.label,
-                          selected: choice == option.backendId,
-                          tone: option.backendId == null ? null : toneOf(option.backendId!),
-                          // Signing in first; that page chooses it once it can run.
-                          onTap: () => option.signInMissing && option.backendId != null
-                              ? push(AgentSignInPage.route(option.backendId!, choose: true))
-                              : unawaited(ref.read(agentBackendChoiceProvider.notifier).select(option.backendId)),
-                        ),
-                    ],
-                  ),
+                child: _EngineChoices(
+                  children: [
+                    for (final option in options)
+                      _EngineCapsule(
+                        id: option.iconId,
+                        label: option.label,
+                        selected: choice == option.backendId,
+                        tone: option.backendId == null ? null : toneOf(option.backendId!),
+                        // Signing in first; that page chooses it once it can run.
+                        onTap: () => option.signInMissing && option.backendId != null
+                            ? push(AgentSignInPage.route(option.backendId!, choose: true))
+                            : unawaited(ref.read(agentBackendChoiceProvider.notifier).select(option.backendId)),
+                      ),
+                  ],
                 ),
               ),
               IconButton(
@@ -117,6 +114,25 @@ class AgentEngineBar extends ConsumerWidget {
               child: AgentRouteChip(backendId: choice),
             ),
         ],
+      ),
+    );
+  }
+}
+
+class _EngineChoices extends StatelessWidget {
+  const _EngineChoices({required this.children});
+
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    // The open drawer claims leftward drags. Wrap up to three rows, then
+    // scroll vertically without attaching to the conversation list.
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxHeight: 3 * 32 + 2 * 6),
+      child: SingleChildScrollView(
+        primary: false,
+        child: Wrap(spacing: 6, runSpacing: 6, children: children),
       ),
     );
   }
@@ -171,7 +187,12 @@ class _EngineCapsule extends StatelessWidget {
               spacing: 6,
               children: [
                 AgentGlyph(id: id, label: label, size: 15, color: ink),
-                Text(label, maxLines: 1, style: theme.textTheme.labelLarge?.copyWith(fontSize: 13, color: ink)),
+                Flexible(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(label, maxLines: 1, style: theme.textTheme.labelLarge?.copyWith(fontSize: 13, color: ink)),
+                  ),
+                ),
                 if (tone case final tone?) AnimatedStatusDot(tone: tone, size: 6),
               ],
             ),
