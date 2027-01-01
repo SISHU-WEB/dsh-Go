@@ -282,6 +282,17 @@ jobs:
           lld_bin="$(brew --prefix lld 2>/dev/null)/bin"
           if [ -x "$HOME/ish-tools/bin/meson" ] && [ -x "$HOME/ish-tools/bin/ninja" ] && [ -x "$llvm_bin/clang" ] && [ -x "$lld_bin/ld.lld" ]; then
             echo "$HOME/ish-tools/bin" >> "$GITHUB_PATH"
+          elif [ "$(uname -m)" = "x86_64" ]; then
+            # Homebrew no longer ships Intel macOS bottles for llvm/lld; use official prebuilt LLVM tarball.
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/llvm.tar.xz" "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz"
+            mkdir -p "$RUNNER_TEMP/llvm"
+            tar -xJf "$RUNNER_TEMP/llvm.tar.xz" --strip-components=1 -C "$RUNNER_TEMP/llvm"
+            rm -f "$RUNNER_TEMP/llvm.tar.xz"
+            llvm_bin="$RUNNER_TEMP/llvm/bin"
+            lld_bin="$RUNNER_TEMP/llvm/bin"
+            python3 -m venv "$RUNNER_TEMP/ish-tools"
+            "$RUNNER_TEMP/ish-tools/bin/pip" install meson==1.7.2 ninja==1.11.1.4
+            echo "$RUNNER_TEMP/ish-tools/bin" >> "$GITHUB_PATH"
           else
             # Homebrew ships ld.lld in its own formula now, not with llvm.
             brew install llvm lld
