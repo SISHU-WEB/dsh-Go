@@ -15,6 +15,7 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 import '../../clipboard/binary_text.dart';
+import '../../desktop/native/voice_channel.dart';
 import '../../desktop/platform.dart';
 import '../../desktop/ui/desktop_paste.dart';
 import '../../feel/feel.dart';
@@ -270,6 +271,7 @@ const double _fontSize = 15.0;
 class _ComposerState extends State<Composer> with SingleTickerProviderStateMixin {
   Duration? _lastEscape;
   bool _pasting = false;
+  bool _wasVoiceActive = false;
   // Keep the editor and its input connection when the footer changes the layout.
   final _fieldKey = GlobalKey();
   final _undo = UndoHistoryController();
@@ -450,6 +452,29 @@ class _ComposerState extends State<Composer> with SingleTickerProviderStateMixin
     final key = event.logicalKey;
     final onDesktopPaste = widget.onDesktopPaste;
     final dictating = widget.voice?.active ?? false;
+    if (isDesktop && widget.voice != null && !widget.busy) {
+      if (event is KeyDownEvent &&
+          key == LogicalKeyboardKey.f8 &&
+          keys.isControlPressed &&
+          keys.isAltPressed &&
+          !keys.isShiftPressed &&
+          !keys.isMetaPressed) {
+        if (dictating) {
+          unawaited(widget.voice!.stop());
+        } else if (widget.voice!.available) {
+          _startVoice();
+        }
+        return KeyEventResult.handled;
+      }
+      if (dictating && key == LogicalKeyboardKey.escape) {
+        if (event is KeyDownEvent) unawaited(widget.voice!.cancel());
+        return KeyEventResult.handled;
+      }
+      if (dictating && (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter)) {
+        if (event is KeyDownEvent) unawaited(widget.voice!.stop());
+        return KeyEventResult.handled;
+      }
+    }
     if (isDesktop && onDesktopPaste != null && !dictating && isDesktopPasteKeyEvent(event)) {
       if (!_pasting) {
         _pasting = true;
@@ -510,12 +535,22 @@ class _ComposerState extends State<Composer> with SingleTickerProviderStateMixin
     return KeyEventResult.handled;
   }
 
+  void _voiceChanged() {
+    final active = widget.voice?.active ?? false;
+    if (_wasVoiceActive && !active && isDesktop && mounted) {
+      widget.focusNode?.requestFocus();
+    }
+    _wasVoiceActive = active;
+  }
+
   @override
   void initState() {
     super.initState();
     NoticeClearance.add(context);
     widget.controller.addListener(_draftChanged);
     widget.voice?.onMessage = _voiceMessage;
+    widget.voice?.addListener(_voiceChanged);
+    _wasVoiceActive = widget.voice?.active ?? false;
     widget.focusNode?.addListener(_focusChanged);
   }
 
@@ -559,7 +594,10 @@ class _ComposerState extends State<Composer> with SingleTickerProviderStateMixin
       if (oldWidget.voice?.onMessage == _voiceMessage) {
         oldWidget.voice?.onMessage = null;
       }
+      oldWidget.voice?.removeListener(_voiceChanged);
       widget.voice?.onMessage = _voiceMessage;
+      widget.voice?.addListener(_voiceChanged);
+      _wasVoiceActive = widget.voice?.active ?? false;
     }
   }
 
@@ -576,6 +614,7 @@ class _ComposerState extends State<Composer> with SingleTickerProviderStateMixin
     if (widget.voice?.onMessage == _voiceMessage) {
       widget.voice?.onMessage = null;
     }
+    widget.voice?.removeListener(_voiceChanged);
     super.dispose();
   }
 
@@ -626,9 +665,56 @@ class _ComposerState extends State<Composer> with SingleTickerProviderStateMixin
   void _startVoice({bool hold = false}) {
     final voice = widget.voice;
     if (voice == null) return;
-    // Dictation shows the text in the field; the keyboard only covers it.
-    (widget.focusNode ?? FocusManager.instance.primaryFocus)?.unfocus();
+    // On phones, dismiss the soft keyboard so dictated text stays visible;
+    // on desktop, keep editor focus so Esc/Enter work during dictation.
+    if (isDesktop) {
+      widget.focusNode?.requestFocus();
+    } else {
+      (widget.focusNode ?? FocusManager.instance.primaryFocus)?.unfocus();
+    }
     unawaited(voice.start(hold: hold));
+  }
+
+  Future<void> _showDesktopMicMenu(Offset globalPosition) async {
+    final devices = await WindowsVoiceService.instance.listDevices();
+    if (!mounted || devices.isEmpty) return;
+    final selected = await WindowsVoiceService.instance.selectedDeviceName();
+    if (!mounted) return;
+    final overlay = Overlay.of(context).context.findRenderObject() as RenderBox?;
+    if (overlay == null) return;
+    final chosen = await showMenu<String>(
+      context: context,
+      position: RelativeRect.fromRect(
+        Rect.fromLTWH(globalPosition.dx, globalPosition.dy, 1, 1),
+        Offset.zero & overlay.size,
+      ),
+      items: [
+        PopupMenuItem<String>(
+          value: '',
+          child: Row(
+            children: [
+              SizedBox(width: 20, child: selected == null ? const Icon(AppIcons.selected, size: 16) : null),
+              const SizedBox(width: 6),
+              const Text('系统默认麦克风'),
+            ],
+          ),
+        ),
+        for (final dev in devices)
+          PopupMenuItem<String>(
+            value: dev.name,
+            child: Row(
+              children: [
+                SizedBox(width: 20, child: selected == dev.name ? const Icon(AppIcons.selected, size: 16) : null),
+                const SizedBox(width: 6),
+                Flexible(child: Text(dev.name, overflow: TextOverflow.ellipsis)),
+              ],
+            ),
+          ),
+      ],
+    );
+    if (chosen != null) {
+      await WindowsVoiceService.instance.selectDeviceName(chosen.isEmpty ? null : chosen);
+    }
   }
 
   @override
@@ -663,7 +749,8 @@ class _ComposerState extends State<Composer> with SingleTickerProviderStateMixin
             final empty = _draftEmpty.value && !widget.hasAttachments;
             final showStop = widget.running && empty && !dictating;
             final micAvailable = !dictating && !showStop && !widget.busy && (voice?.available ?? false);
-            final showMic = micAvailable && empty;
+            final showDesktopMic = isDesktop && !dictating && !widget.busy && (voice?.available ?? false);
+            final showMic = !isDesktop && micAvailable && empty;
             final enabled =
                 !widget.busy && widget.connected && widget.sessionReady && (showStop || !empty || widget.sendWhenEmpty);
             final emptySend = empty && widget.sendWhenEmpty && !showStop && !showMic && !dictating;
@@ -877,6 +964,20 @@ class _ComposerState extends State<Composer> with SingleTickerProviderStateMixin
             );
             final actions = <Widget>[
               accessorySlot,
+              if (showDesktopMic) ...[
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onSecondaryTapUp: (details) => unawaited(_showDesktopMicMenu(details.globalPosition)),
+                  child: _SendButton(
+                    mode: _KeyMode.mic,
+                    busy: phase == VoicePhase.starting,
+                    enabled: true,
+                    sendLabel: '${l10n.chatVoiceInput} (Ctrl+Alt+F8 · 右键切换麦克风)',
+                    onTap: _startVoice,
+                  ),
+                ),
+                const SizedBox(width: _keyGap),
+              ],
               // An empty tavern send asks for a new reply even when dictation is available.
               if (showMic && widget.sendWhenEmpty) ...[
                 _SendButton(
@@ -1313,8 +1414,12 @@ class _SendButtonState extends State<_SendButton> {
     final (icon, size, label) = switch (mode) {
       _KeyMode.send => (AppIcons.send, 20.0, widget.sendLabel ?? l10n.commonSend),
       _KeyMode.stopRun => (AppIcons.stopGenerating, 18.0, l10n.chatStopGenerating),
-      _KeyMode.mic => (AppIcons.voice, 20.0, l10n.chatVoiceInput),
-      _KeyMode.stopVoice => (AppIcons.stopGenerating, 18.0, l10n.chatStopVoiceInput),
+      _KeyMode.mic => (AppIcons.voice, 20.0, widget.sendLabel ?? l10n.chatVoiceInput),
+      _KeyMode.stopVoice => (
+        isDesktop ? AppIcons.done : AppIcons.stopGenerating,
+        isDesktop ? 20.0 : 18.0,
+        l10n.chatStopVoiceInput,
+      ),
     };
     final button = Semantics(
       button: true,

@@ -20,6 +20,7 @@ import '../l10n/l10n.dart';
 import 'native/app_channel.dart';
 import 'native/feel_channel.dart';
 import 'native/files_channel.dart';
+import 'native/voice_channel.dart';
 
 /// Answers one method call of a channel; [DesktopChannels.notAvailable] is "not implemented".
 typedef ChannelHandler = Future<Object?> Function(String method, Object? arguments);
@@ -50,10 +51,11 @@ abstract final class DesktopChannels {
     if (!Platform.isMacOS) 'dsh/feel': handleFeelChannel,
     'dsh/files': handleFilesChannel,
     'dsh/notify': _handleNotifyChannel,
+    if (Platform.isWindows) 'dsh/voice': handleWindowsVoiceChannel,
   };
 
   /// The phone's event streams (`EventChannel`s): listening works, nothing is ever sent.
-  static const silentEvents = {
+  static final Set<String> silentEvents = {
     'dsh/companion_screen/state',
     'dsh/guest/events',
     'dsh/notify/actions',
@@ -65,7 +67,7 @@ abstract final class DesktopChannels {
     'dsh/native-media/events',
     'dsh/root/events',
     'dsh/runtime/events',
-    'dsh/voice/events',
+    if (!Platform.isWindows) 'dsh/voice/events',
   };
 }
 
@@ -90,6 +92,9 @@ class DesktopMessenger implements BinaryMessenger {
     if (message == null) return _inner.send(channel, message);
     final handler = DesktopChannels.handlers[channel];
     if (handler != null) return _answer(handler, message);
+    if (Platform.isWindows && channel == 'dsh/voice/events') {
+      return Future.value(_codec.encodeSuccessEnvelope(null));
+    }
     if (DesktopChannels.silentEvents.contains(channel)) return Future.value(_codec.encodeSuccessEnvelope(null));
     return _inner.send(channel, message);
   }
@@ -112,5 +117,13 @@ class DesktopMessenger implements BinaryMessenger {
       _inner.handlePlatformMessage(channel, data, callback);
 
   @override
-  void setMessageHandler(String channel, MessageHandler? handler) => _inner.setMessageHandler(channel, handler);
+  void setMessageHandler(String channel, MessageHandler? handler) {
+    if (Platform.isWindows && channel == 'dsh/voice/events') {
+      WindowsVoiceService.instance.attachEventSink(
+        handler == null ? null : (event) => unawaited(handler(_codec.encodeSuccessEnvelope(event))),
+      );
+      return;
+    }
+    _inner.setMessageHandler(channel, handler);
+  }
 }

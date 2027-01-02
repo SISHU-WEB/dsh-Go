@@ -19,7 +19,9 @@ namespace {
 
 constexpr UINT_PTR kShowFallbackTimer = 1;
 constexpr UINT kFirewallDoneMessage = WM_APP + 102;
+constexpr UINT kVoiceEventMessage = WM_APP + 103;
 constexpr char kDesktopChannelName[] = "dsh/desktop";
+constexpr char kVoiceAudioChannelName[] = "dsh/windows_audio";
 
 const flutter::EncodableValue* FindValue(const flutter::EncodableMap* map,
                                          const char* key) {
@@ -34,6 +36,22 @@ const std::string* FindString(const flutter::EncodableMap* map,
                               const char* key) {
   const auto* value = FindValue(map, key);
   return value ? std::get_if<std::string>(value) : nullptr;
+}
+
+bool FindInt(const flutter::EncodableMap* map, const char* key, int* out) {
+  const auto* value = FindValue(map, key);
+  if (value == nullptr || out == nullptr) {
+    return false;
+  }
+  if (const auto* i32 = std::get_if<int32_t>(value)) {
+    *out = static_cast<int>(*i32);
+    return true;
+  }
+  if (const auto* i64 = std::get_if<int64_t>(value)) {
+    *out = static_cast<int>(*i64);
+    return true;
+  }
+  return false;
 }
 
 bool ParseTrayItems(const flutter::EncodableValue* raw_items,
@@ -118,6 +136,7 @@ bool FlutterWindow::OnCreate() {
   alive_->store(true, std::memory_order_release);
   RegisterPlugins(flutter_controller_->engine());
   RegisterWindowsChannel();
+  RegisterVoiceAudioChannel();
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
   RegisterDropTarget();
 
@@ -146,6 +165,7 @@ bool FlutterWindow::OnCreate() {
 
 void FlutterWindow::CleanupBeforeEngineTeardown() {
   desktop_web::Close();
+  voice_.Cancel();
   alive_->store(false, std::memory_order_release);
   HWND hwnd = GetHandle();
   if (hwnd != nullptr) {
@@ -155,6 +175,10 @@ void FlutterWindow::CleanupBeforeEngineTeardown() {
                           kFirewallDoneMessage, PM_REMOVE)) {
       delete reinterpret_cast<firewall::ElevationResult*>(msg.lParam);
     }
+    while (::PeekMessageW(&msg, hwnd, kVoiceEventMessage,
+                          kVoiceEventMessage, PM_REMOVE)) {
+      delete reinterpret_cast<WindowsVoiceEvent*>(msg.lParam);
+    }
   }
   if (drop_target_ != nullptr) {
     drop_target_->Detach();
@@ -163,6 +187,10 @@ void FlutterWindow::CleanupBeforeEngineTeardown() {
   }
   tray_.Destroy();
   pending_firewall_result_.reset();
+  if (voice_audio_channel_) {
+    voice_audio_channel_->SetMethodCallHandler(nullptr);
+    voice_audio_channel_.reset();
+  }
   if (windows_channel_) {
     windows_channel_->SetMethodCallHandler(nullptr);
     windows_channel_.reset();
@@ -185,6 +213,81 @@ void FlutterWindow::RegisterWindowsChannel() {
       [this](const auto& call, auto result) {
         HandleWindowsCall(call, std::move(result));
       });
+}
+
+void FlutterWindow::RegisterVoiceAudioChannel() {
+  voice_audio_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), kVoiceAudioChannelName,
+          &flutter::StandardMethodCodec::GetInstance());
+  voice_audio_channel_->SetMethodCallHandler(
+      [this](const auto& call, auto result) {
+        HandleVoiceAudioCall(call, std::move(result));
+      });
+}
+
+void FlutterWindow::HandleVoiceAudioCall(
+    const flutter::MethodCall<flutter::EncodableValue>& call,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  const auto* args =
+      call.arguments()
+          ? std::get_if<flutter::EncodableMap>(call.arguments())
+          : nullptr;
+  const std::string& method = call.method_name();
+  if (method == "isAvailable") {
+    result->Success(flutter::EncodableValue(WindowsVoiceCapture::IsAvailable()));
+    return;
+  }
+  if (method == "listDevices") {
+    auto devices = WindowsVoiceCapture::ListDevices();
+    flutter::EncodableList list;
+    list.reserve(devices.size());
+    for (const auto& dev : devices) {
+      flutter::EncodableMap item;
+      item[flutter::EncodableValue("id")] = flutter::EncodableValue(dev.id);
+      item[flutter::EncodableValue("name")] = flutter::EncodableValue(dev.name);
+      list.emplace_back(std::move(item));
+    }
+    result->Success(flutter::EncodableValue(std::move(list)));
+    return;
+  }
+  if (method == "start") {
+    int session_id = 0;
+    int max_seconds = 180;
+    int device_id = -1;
+    FindInt(args, "sessionId", &session_id);
+    FindInt(args, "maxSeconds", &max_seconds);
+    FindInt(args, "deviceId", &device_id);
+    std::string err;
+    if (!voice_.Start(GetHandle(), kVoiceEventMessage, session_id, max_seconds,
+                      device_id, &err)) {
+      result->Error("audio", err.empty() ? "microphone_failed" : err);
+      return;
+    }
+    result->Success(flutter::EncodableValue(true));
+    return;
+  }
+  if (method == "stop") {
+    std::vector<uint8_t> wav;
+    voice_.Stop(&wav);
+    if (wav.empty()) {
+      result->Success();
+    } else {
+      result->Success(flutter::EncodableValue(std::move(wav)));
+    }
+    return;
+  }
+  if (method == "cancel") {
+    voice_.Cancel();
+    result->Success();
+    return;
+  }
+  if (method == "openPrivacySettings") {
+    result->Success(
+        flutter::EncodableValue(WindowsVoiceCapture::OpenPrivacySettings()));
+    return;
+  }
+  result->NotImplemented();
 }
 
 void FlutterWindow::RegisterDropTarget() {
@@ -631,6 +734,36 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (message == kVoiceEventMessage) {
+    std::unique_ptr<WindowsVoiceEvent> ev(
+        reinterpret_cast<WindowsVoiceEvent*>(lparam));
+    if (ev && alive_->load(std::memory_order_acquire) && voice_audio_channel_) {
+      flutter::EncodableMap map;
+      map[flutter::EncodableValue("sessionId")] =
+          flutter::EncodableValue(ev->session_id);
+      if (ev->kind == WindowsVoiceEventKind::kChunk) {
+        map[flutter::EncodableValue("level")] =
+            flutter::EncodableValue(ev->level);
+        map[flutter::EncodableValue("pcm")] =
+            flutter::EncodableValue(std::move(ev->pcm));
+        voice_audio_channel_->InvokeMethod(
+            "onChunk",
+            std::make_unique<flutter::EncodableValue>(std::move(map)));
+      } else if (ev->kind == WindowsVoiceEventKind::kLimit) {
+        voice_audio_channel_->InvokeMethod(
+            "onLimit",
+            std::make_unique<flutter::EncodableValue>(std::move(map)));
+      } else if (ev->kind == WindowsVoiceEventKind::kError) {
+        map[flutter::EncodableValue("code")] =
+            flutter::EncodableValue(ev->error_code);
+        voice_audio_channel_->InvokeMethod(
+            "onError",
+            std::make_unique<flutter::EncodableValue>(std::move(map)));
+      }
+    }
+    return 0;
+  }
+
   if (message == kFirewallDoneMessage) {
     std::unique_ptr<firewall::ElevationResult> payload(
         reinterpret_cast<firewall::ElevationResult*>(lparam));
@@ -665,6 +798,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
 
   switch (message) {
     case WM_DESTROY:
+      voice_.Cancel();
       alive_->store(false, std::memory_order_release);
       ::KillTimer(hwnd, kShowFallbackTimer);
       {
@@ -672,6 +806,10 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         while (::PeekMessageW(&msg, hwnd, kFirewallDoneMessage,
                               kFirewallDoneMessage, PM_REMOVE)) {
           delete reinterpret_cast<firewall::ElevationResult*>(msg.lParam);
+        }
+        while (::PeekMessageW(&msg, hwnd, kVoiceEventMessage,
+                              kVoiceEventMessage, PM_REMOVE)) {
+          delete reinterpret_cast<WindowsVoiceEvent*>(msg.lParam);
         }
       }
       break;

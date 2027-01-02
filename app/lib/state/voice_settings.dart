@@ -50,9 +50,9 @@ class VoiceSettingsController extends Notifier<VoiceMode> {
 
   @override
   VoiceMode build() {
-    // iOS initially offered only system dictation. Keep recordings there until
-    // the person explicitly selects a different recognition mode.
-    _saved = ref.watch(operatingSystemProvider) == 'ios' ? VoiceMode.system : VoiceMode.auto;
+    // iOS and Windows default to on-device local dictation instead of cloud speech.
+    final os = ref.watch(operatingSystemProvider);
+    _saved = os == 'ios' || os == 'windows' ? VoiceMode.system : VoiceMode.auto;
     _loaded = _load();
     return _saved;
   }
